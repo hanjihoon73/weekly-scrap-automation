@@ -1,4 +1,6 @@
 import os
+import sys
+import ssl
 import smtplib
 import time
 import re
@@ -43,11 +45,14 @@ def load_config(mode="full"):
     else:
         recipients = all_recipients
 
+    raw_port = (os.getenv("SMTP_PORT") or "587").strip()
+    smtp_port = int(raw_port) if raw_port.isdigit() else 587
+
     return {
-        "smtp_server": os.getenv("SMTP_SERVER"),
-        "smtp_port": int(os.getenv("SMTP_PORT", 587)),
-        "sender_email": os.getenv("SENDER_EMAIL"),
-        "sender_password": os.getenv("SENDER_PASSWORD"),
+        "smtp_server": (os.getenv("SMTP_SERVER") or "smtp.gmail.com").strip(),
+        "smtp_port": smtp_port,
+        "sender_email": (os.getenv("SENDER_EMAIL") or "").strip(),
+        "sender_password": (os.getenv("SENDER_PASSWORD") or "").strip(),
         "receiver_email": recipients
     }
 
@@ -393,21 +398,58 @@ def send_email(results, config):
         
     body += "감사합니다."
     
-    msg.attach(MIMEText(body, 'plain'))
+    msg.attach(MIMEText(body, 'plain', 'utf-8'))
     
-    try:
-        server = smtplib.SMTP(config["smtp_server"], config["smtp_port"])
-        server.starttls()
-        server.login(config["sender_email"], config["sender_password"])
-        
-        # Send to multiple recipients
-        recipients = config["receiver_email"] if isinstance(config["receiver_email"], list) else [config["receiver_email"]]
-        server.send_message(msg, to_addrs=recipients)
-        
-        server.quit()
-        print("Email sent successfully!")
-    except Exception as e:
-        print(f"Failed to send email: {e}")
+    recipients = config["receiver_email"] if isinstance(config["receiver_email"], list) else [config["receiver_email"]]
+    smtp_server = config["smtp_server"]
+    primary_port = config["smtp_port"]
+
+    # 설정된 포트를 우선 시도하고, 연결 종료 에러 시 대체 포트(465 SSL <-> 587 STARTTLS)로 폴백 재시도
+    if primary_port == 465:
+        connection_plans = [(465, True), (587, False), (465, True)]
+    else:
+        connection_plans = [(primary_port, False), (465, True), (primary_port, False)]
+
+    last_error = None
+    for attempt, (port, use_ssl) in enumerate(connection_plans, 1):
+        server = None
+        try:
+            mode_label = "SSL" if use_ssl else "STARTTLS"
+            print(f"[INFO] Connecting to SMTP {smtp_server}:{port} ({mode_label}, attempt {attempt}/{len(connection_plans)})...")
+            context = ssl.create_default_context()
+
+            if use_ssl:
+                server = smtplib.SMTP_SSL(smtp_server, port, timeout=30, context=context)
+                server.ehlo()
+            else:
+                server = smtplib.SMTP(smtp_server, port, timeout=30)
+                server.ehlo()
+                server.starttls(context=context)
+                server.ehlo()
+
+            server.login(config["sender_email"], config["sender_password"])
+            server.send_message(msg, to_addrs=recipients)
+
+            try:
+                server.quit()
+            except Exception:
+                pass
+
+            print("Email sent successfully!")
+            return
+        except Exception as e:
+            last_error = e
+            print(f"[WARN] Attempt {attempt} failed ({smtp_server}:{port} {mode_label}): {e}")
+            if server is not None:
+                try:
+                    server.close()
+                except Exception:
+                    pass
+            if attempt < len(connection_plans):
+                time.sleep(3)
+
+    print(f"Failed to send email after {len(connection_plans)} attempts: {last_error}")
+    sys.exit(1)
 
 def main():
     import argparse
