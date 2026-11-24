@@ -2,8 +2,8 @@ name: Weekly Blog Scraper
 
 on:
   schedule:
-    # 매주 금요일 KST 12:20에 실행 (UTC 03:20)
-    - cron: '20 3 * * 5'
+    # 매주 월/수/금 KST 03:00에 실행 (UTC 일/화/목 18:00)
+    - cron: '0 18 * * 0,2,4'
   workflow_dispatch:
     inputs:
       mode:
