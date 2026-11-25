@@ -2,8 +2,8 @@ name: Weekly Review Notion Sync
 
 on:
   schedule:
-    # 매주 금요일 KST 12:50 실행 (UTC 03:50) — 메일 발송 워크플로우(12:20) 이후로 분리
-    - cron: '50 3 * * 5'
+    # 매주 월/수/금 KST 03:30 실행 (UTC 일/화/목 18:30) — 메일 발송 워크플로우(03:00) 이후로 분리
+    - cron: '30 18 * * 0,2,4'
   workflow_dispatch:
     inputs:
       dry_run:
