@@ -118,257 +118,321 @@ def parse_date_text(date_text):
             
     return False, None
 
-def scrape_naver_blog(scrape_only=False, title_pattern=None, query_text="깨봉수학"):
-    """Scrape Naver for blog results for '깨봉수학' using refined card-based extraction.
-
-    title_pattern: 제목 필터 정규식 (None이면 기존 동작대로 '깨봉수학' 포함 여부로 판단)
-                   - 메일 발송(scrape_naver_email)은 기본값 사용 → 기존 동작 그대로 유지
-                   - 노션 동기화(sync_reviews_to_notion)는 '깨봉|QUEBON' 등 넓은 패턴 사용
-    """
-    results = []
-    # 제목 필터 함수: 패턴 미지정 시 기존 조건('깨봉수학' 포함)과 동일
-    if title_pattern:
-        _title_re = re.compile(title_pattern, re.IGNORECASE)
-        title_ok = lambda t: bool(_title_re.search(t))
-    else:
-        title_ok = lambda t: "깨봉수학" in t
-    
+def _create_chrome_driver(driver_path):
+    """봇 탐지 완화 옵션과 타임아웃이 적용된 Chrome WebDriver 인스턴스를 생성합니다."""
     chrome_options = Options()
-    chrome_options.add_experimental_option("detach", True)
-    chrome_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36")
-    
-    # GitHub Actions 환경일 경우 Headless 모드 추가
+    chrome_options.add_argument(
+        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+    chrome_options.add_argument("--lang=ko-KR")
+    chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    chrome_options.add_experimental_option("useAutomationExtension", False)
+
+    # GitHub Actions 환경일 경우 Headless 모드 추가, 로컬에서는 창 유지
     if os.environ.get("GITHUB_ACTIONS") == "true":
         chrome_options.add_argument("--headless=new")
         chrome_options.add_argument("--no-sandbox")
         chrome_options.add_argument("--disable-dev-shm-usage")
         chrome_options.add_argument("--disable-gpu")
         chrome_options.add_argument("--window-size=1920,1080")
+    else:
+        chrome_options.add_experimental_option("detach", True)
 
-    
-    service = Service(ChromeDriverManager().install())
+    service = Service(driver_path)
     driver = webdriver.Chrome(service=service, options=chrome_options)
-    wait = WebDriverWait(driver, 20)
-    
-    # Stats for logging
-    total_cards_count = 0
+    driver.set_page_load_timeout(30)
+
+    try:
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"},
+        )
+    except Exception:
+        pass
+
+    return driver
+
+
+def _parse_cards(cards, title_ok, scrape_only):
+    """검색 결과 카드 목록에서 블로그 제목·URL·날짜를 추출하고 필터링합니다."""
+    results = []
+    total_cards_count = len(cards)
     kept_count = 0
     skipped_count = 0
-    
-    try:
-        query = quote(query_text)  # 검색어 (기본값: 깨봉수학)
-        # User preferred URL: ssc=tab.blog.all (Explicit Blog Tab)
-        search_url = f"https://search.naver.com/search.naver?ssc=tab.blog.all&query={query}&sm=tab_opt&nso=so%3Ar%2Cp%3A1w"
-        
+    seen_urls = set()
+
+    for idx, card in enumerate(cards, 1):
+        decision = "SKIPPED"
+        reason = ""
+        current_title = ""
+        current_url = ""
+        current_date = ""
+
+        try:
+            title_elem = None
+            title_selectors = [
+                "span.sds-comps-text-type-headline1", # Fender
+                "a.api_txt_lines.total_tit",         # New Blog Tab
+                "a.title_link",                       # Standard List
+                "dt > a",                             # Old List
+                ".title"                              # Generic
+            ]
+
+            for t_sel in title_selectors:
+                try:
+                    title_elem = card.find_element(By.CSS_SELECTOR, t_sel)
+                    current_title = title_elem.text.strip()
+                    if current_title:
+                        if title_elem.tag_name == "a":
+                            current_url = title_elem.get_attribute("href")
+                        else:
+                            try:
+                                url_elem = title_elem.find_element(By.XPATH, "./ancestor::a[@href]")
+                                current_url = url_elem.get_attribute("href")
+                            except Exception:
+                                pass
+
+                        if current_url:
+                            break
+                except Exception:
+                    continue
+
+            date_selectors = [
+                "span.sub_time",
+                "span.date",
+                "span.sds-comps-text-type-caption",
+                "span.sds-comps-info-list-item-text", # Common in Fender for dates
+                ".caption",
+                ".date"
+            ]
+            for d_sel in date_selectors:
+                try:
+                    date_elem = card.find_element(By.CSS_SELECTOR, d_sel)
+                    current_date = date_elem.text.strip()
+                    if current_date and re.search(r"(\d|전|방금|어제)", current_date):
+                        break
+                    else:
+                        current_date = ""
+                except Exception:
+                    continue
+
+            if not current_date:
+                try:
+                    date_keywords = ["시간 전", "일 전", "주 전", "어제", "방금 전", "분 전"]
+                    for kw in date_keywords:
+                        try:
+                            kw_elem = card.find_element(By.XPATH, f".//span[contains(text(), '{kw}')]")
+                            current_date = kw_elem.text.strip()
+                            if current_date:
+                                break
+                        except Exception:
+                            continue
+                        if current_date:
+                            break
+                except Exception:
+                    pass
+
+            if not current_date:
+                card_text = card.text
+                date_match = re.search(
+                    r"(\d+\s*시간\s*전|\d+\s*일\s*전|\d{4}\.\d{2}\.\d{2}\.|1주\s*전|어제|방금\s*전|\d+\s*분\s*전)",
+                    card_text,
+                )
+                if date_match:
+                    current_date = date_match.group(1).strip()
+
+            if current_url:
+                current_url = normalize_url(current_url)
+
+            if not current_title or not current_url or not current_date:
+                reason = f"Missing components (Title:{bool(current_title)}, URL:{bool(current_url)}, Date:{bool(current_date)})"
+            elif current_url in seen_urls:
+                reason = "Duplicate URL"
+            elif not title_ok(current_title):
+                reason = "Title does not match title filter"
+            else:
+                parsed_url = urlparse(current_url)
+                domain = parsed_url.netloc.lower()
+                allowed_domains = [
+                    "blog.naver.com",
+                    "tistory.com",
+                    "brunch.co.kr",
+                    "post.naver.com",
+                    "blog.daum.net"
+                ]
+                is_allowed_domain = any(allowed in domain for allowed in allowed_domains)
+
+                if not is_allowed_domain:
+                    reason = f"Domain '{domain}' is not an allowed blog platform"
+                else:
+                    is_within_7_days, _ = parse_date_text(current_date)
+                    if is_within_7_days:
+                        decision = "KEPT"
+                        results.append({
+                            "title": current_title,
+                            "url": current_url,
+                            "date": current_date
+                        })
+                        seen_urls.add(current_url)
+                        kept_count += 1
+                    else:
+                        reason = "Outside 7-day range"
+
+        except Exception as e:
+            decision = "ERROR"
+            reason = str(e)
+
+        if decision != "KEPT":
+            skipped_count += 1
+
         if scrape_only:
-            print(f"\n[DEBUG] Navigating to: {search_url}")
-            
-        driver.get(search_url)
-        
-        # Primary container selectors (Nexearch Fender, Blog Tab Fender, and Standard List styles)
-        card_selectors = [
-            "div.fds-web-doc-root.fds-web-normal-doc-root",
-            "div.fds-ugc-single-intention-item-list-tab > div", # Blog Tab organic results
-            "li[class*='lst']",                                 # Standard List / Ads
-            "li.bx",                                           # Standard Card / Filter
-            "div.total_area"                                    # Older style
-        ]
-        
-        cards = []
-        best_selector = None
-        
-        for selector in card_selectors:
+            log_line = f"[{idx}] {decision}: {current_title or 'N/A'}"
+            if reason:
+                log_line += f" ({reason})"
+            print(log_line)
+            if current_url:
+                print(f"    URL: {current_url}")
+            if current_date:
+                print(f"    Date: {current_date}")
+
+    if scrape_only:
+        print(f"\n=== SCRAPE SUMMARY ===")
+        print(f"Total cards found: {total_cards_count}")
+        print(f"Kept count: {kept_count}")
+        print(f"Skipped count: {skipped_count}")
+        print("======================\n")
+
+    return results
+
+
+def _log_page_diagnostics(driver, attempt, max_retries):
+    """카드를 찾지 못했을 때 페이지 상태(URL, 제목, 본문 일부)를 콘솔에 출력합니다."""
+    try:
+        curr_url = driver.current_url
+    except Exception:
+        curr_url = "N/A"
+    try:
+        page_title = driver.title
+    except Exception:
+        page_title = "N/A"
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+        body_snippet = re.sub(r"\s+", " ", body_text).strip()[:300]
+    except Exception:
+        body_snippet = "N/A"
+
+    print(f"[WARN] [Attempt {attempt}/{max_retries}] Timed out or no cards found with any known selectors.")
+    print(f"[DIAG] URL={curr_url} | Title={page_title} | Body={body_snippet}")
+
+
+def scrape_naver_blog(scrape_only=False, title_pattern=None, query_text="깨봉수학", max_retries=3):
+    """Scrape Naver for blog results for '깨봉수학' using refined card-based extraction.
+
+    title_pattern: 제목 필터 정규식 (None이면 기존 동작대로 '깨봉수학' 포함 여부로 판단)
+                   - 메일 발송(scrape_naver_email)은 기본값 사용 → 기존 동작 그대로 유지
+                   - 노션 동기화(sync_reviews_to_notion)는 '깨봉|QUEBON' 등 넓은 패턴 사용
+    max_retries  : 해외 러너 IP 차단/로딩 지연 시 새 브라우저 세션으로 재시도할 최대 횟수
+    """
+    # 제목 필터 함수: 패턴 미지정 시 기존 조건('깨봉수학' 포함)과 동일
+    if title_pattern:
+        _title_re = re.compile(title_pattern, re.IGNORECASE)
+        title_ok = lambda t: bool(_title_re.search(t))
+    else:
+        title_ok = lambda t: "깨봉수학" in t
+
+    driver_path = ChromeDriverManager().install()
+    query = quote(query_text)  # 검색어 (기본값: 깨봉수학)
+    # User preferred URL: ssc=tab.blog.all (Explicit Blog Tab)
+    search_url = f"https://search.naver.com/search.naver?ssc=tab.blog.all&query={query}&sm=tab_opt&nso=so%3Ar%2Cp%3A1w"
+
+    # Primary container selectors (Nexearch Fender, Blog Tab Fender, and Standard List styles)
+    card_selectors = [
+        "div.fds-web-doc-root.fds-web-normal-doc-root",
+        "div.fds-ugc-single-intention-item-list-tab > div", # Blog Tab organic results
+        "li[class*='lst']",                                 # Standard List / Ads
+        "li.bx",                                           # Standard Card / Filter
+        "div.total_area"                                    # Older style
+    ]
+    combined_selector = ", ".join(card_selectors)
+    no_result_keywords = ("검색결과가 없습니다", "검색 결과가 없습니다")
+
+    for attempt in range(1, max_retries + 1):
+        driver = None
+        should_retry = False
+
+        try:
+            driver = _create_chrome_driver(driver_path)
+            wait = WebDriverWait(driver, 15)
+
+            if scrape_only:
+                print(f"\n[DEBUG] Navigating to (attempt {attempt}/{max_retries}): {search_url}")
+
+            driver.get(search_url)
+
+            # 5개 셀렉터를 1회 통합 대기하여 대기 시간 단축 (100초 -> 최대 15초)
             try:
-                # Shorter wait for each, but we already waited 20s if nothing found?
-                # Actually, let's wait for ANY of them.
-                wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
-                cards = driver.find_elements(By.CSS_SELECTOR, selector)
-                if cards:
+                wait.until(
+                    lambda d: d.find_elements(By.CSS_SELECTOR, combined_selector)
+                    or any(kw in d.page_source for kw in no_result_keywords)
+                )
+            except Exception:
+                pass
+
+            cards = []
+            best_selector = None
+            for selector in card_selectors:
+                found_cards = driver.find_elements(By.CSS_SELECTOR, selector)
+                if found_cards:
+                    cards = found_cards
                     best_selector = selector
                     if scrape_only:
                         print(f"[DEBUG] Found {len(cards)} cards using selector: {best_selector}")
                     break
-            except:
-                continue
 
-        if not cards:
-            if scrape_only:
-                print(f"[DEBUG] Timed out or no cards found with any known selectors.")
-            os.makedirs(TMP_DIR, exist_ok=True)
-            driver.save_screenshot(os.path.join(TMP_DIR, "timeout_screenshot.png"))
-            with open(os.path.join(TMP_DIR, "naver_page_source.html"), 'w', encoding='utf-8') as f:
-                f.write(driver.page_source)
-            return []
+            if not cards:
+                page_source = driver.page_source or ""
+                if any(kw in page_source for kw in no_result_keywords):
+                    print("[INFO] Naver returned no blog search results for this query/period (0 results).")
+                    return []
 
-        total_cards_count = len(cards)
-        seen_urls = set()
-        
-        for idx, card in enumerate(cards, 1):
-            decision = "SKIPPED"
-            reason = ""
-            current_title = ""
-            current_url = ""
-            current_date = ""
-            
-            try:
-                # Flexible extraction based on selector or fallback
-                # 1) Try Fender style (Integrated Search)
-                title_elem = None
-                
-                # Title & URL Candidates
-                title_selectors = [
-                    "span.sds-comps-text-type-headline1", # Fender
-                    "a.api_txt_lines.total_tit",         # New Blog Tab
-                    "a.title_link",                       # Standard List
-                    "dt > a",                             # Old List
-                    ".title"                              # Generic
-                ]
-                
-                for t_sel in title_selectors:
-                    try:
-                        title_elem = card.find_element(By.CSS_SELECTOR, t_sel)
-                        current_title = title_elem.text.strip()
-                        if current_title:
-                            # If it's an <a> tag, get href directly. If not, look for ancestor <a>.
-                            if title_elem.tag_name == "a":
-                                current_url = title_elem.get_attribute("href")
-                            else:
-                                try:
-                                    url_elem = title_elem.find_element(By.XPATH, "./ancestor::a[@href]")
-                                    current_url = url_elem.get_attribute("href")
-                                except:
-                                    pass
-                            
-                            if current_url: break
-                    except:
-                        continue
-                
-                # 3) Extract date_text
-                # Try specific date elements first
-                date_selectors = [
-                    "span.sub_time",
-                    "span.date",
-                    "span.sds-comps-text-type-caption",
-                    "span.sds-comps-info-list-item-text", # Common in Fender for dates
-                    ".caption",
-                    ".date"
-                ]
-                for d_sel in date_selectors:
-                    try:
-                        date_elem = card.find_element(By.CSS_SELECTOR, d_sel)
-                        current_date = date_elem.text.strip()
-                        if current_date and re.search(r"(\d|전|방금|어제)", current_date): 
-                            break
-                        else:
-                            current_date = ""
-                    except:
-                        continue
-                
-                # Fallback Date: Search for ALL elements containing date-like text
-                if not current_date:
-                    try:
-                        # Find spans containing common date keywords
-                        date_keywords = ["시간 전", "일 전", "주 전", "어제", "방금 전", "분 전"]
-                        for kw in date_keywords:
-                            try:
-                                kw_elem = card.find_element(By.XPATH, f".//span[contains(text(), '{kw}')]")
-                                current_date = kw_elem.text.strip()
-                                if current_date: break
-                            except:
-                                continue
-                            if current_date: break
-                    except:
-                        pass
-                
-                # Fallback: regex on the whole card text
-                if not current_date:
-                    card_text = card.text
-                    date_match = re.search(r"(\d+\s*시간\s*전|\d+\s*일\s*전|\d{4}\.\d{2}\.\d{2}\.|1주\s*전|어제|방금\s*전|\d+\s*분\s*전)", card_text)
-                    if date_match:
-                        current_date = date_match.group(1).strip()
-                
-                # Normalize URL for deduplication/filtering
-                if current_url:
-                    current_url = normalize_url(current_url)
-                
-                if not current_title or not current_url or not current_date:
-                    reason = f"Missing components (Title:{bool(current_title)}, URL:{bool(current_url)}, Date:{bool(current_date)})"
-                elif current_url in seen_urls:
-                    reason = "Duplicate URL"
-                else:
-                    # 4) Check if title contains '깨봉수학'
-                    if not title_ok(current_title):
-                        reason = "Title does not match title filter"
-                    else:
-                        # 5) Domain filtering: Only include recognized blog platforms
-                        parsed_url = urlparse(current_url)
-                        domain = parsed_url.netloc.lower()
-                        
-                        allowed_domains = [
-                            "blog.naver.com", 
-                            "tistory.com", 
-                            "brunch.co.kr", 
-                            "post.naver.com", 
-                            "blog.daum.net"
-                        ]
-                        
-                        is_allowed_domain = any(allowed in domain for allowed in allowed_domains)
-                        
-                        if not is_allowed_domain:
-                            reason = f"Domain '{domain}' is not an allowed blog platform"
-                        else:
-                            # 6) Enforce 1-week filter logic
-                            is_within_7_days, _ = parse_date_text(current_date)
-                            if is_within_7_days:
-                                decision = "KEPT"
-                                results.append({
-                                    "title": current_title,
-                                    "url": current_url,
-                                    "date": current_date
-                                })
-                                seen_urls.add(current_url)
-                                kept_count += 1
-                            else:
-                                reason = "Outside 7-day range"
-                        
-            except Exception as e:
-                decision = "ERROR"
-                reason = str(e)
-            
-            if decision != "KEPT":
-                skipped_count += 1
-                
-            if scrape_only:
-                log_line = f"[{idx}] {decision}: {current_title or 'N/A'}"
-                if reason:
-                    log_line += f" ({reason})"
-                print(log_line)
-                if current_url:
-                    print(f"    URL: {current_url}")
-                if current_date:
-                    print(f"    Date: {current_date}")
+                _log_page_diagnostics(driver, attempt, max_retries)
+                os.makedirs(TMP_DIR, exist_ok=True)
+                driver.save_screenshot(os.path.join(TMP_DIR, "timeout_screenshot.png"))
+                with open(os.path.join(TMP_DIR, "naver_page_source.html"), "w", encoding="utf-8") as f:
+                    f.write(page_source)
+                should_retry = True
+            else:
+                results = _parse_cards(cards, title_ok, scrape_only)
+                os.makedirs(TMP_DIR, exist_ok=True)
+                driver.save_screenshot(os.path.join(TMP_DIR, "naver_scrap_result.png"))
+                with open(os.path.join(TMP_DIR, "naver_page_source.html"), "w", encoding="utf-8") as f:
+                    f.write(driver.page_source)
+                return results
 
-        if scrape_only:
-            print(f"\n=== SCRAPE SUMMARY ===")
-            print(f"Total cards found: {total_cards_count}")
-            print(f"Kept count: {kept_count}")
-            print(f"Skipped count: {skipped_count}")
-            print("======================\n")
+        except Exception as e:
+            print(f"[WARN] [Attempt {attempt}/{max_retries}] Critical error during scraping: {e}")
+            if driver is not None:
+                try:
+                    os.makedirs(TMP_DIR, exist_ok=True)
+                    driver.save_screenshot(os.path.join(TMP_DIR, "error_screenshot.png"))
+                except Exception:
+                    pass
+            should_retry = True
+        finally:
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
 
-        # Diagnostics
-        os.makedirs(TMP_DIR, exist_ok=True)
-        driver.save_screenshot(os.path.join(TMP_DIR, "naver_scrap_result.png"))
-        with open(os.path.join(TMP_DIR, "naver_page_source.html"), "w", encoding="utf-8") as f:
-            f.write(driver.page_source)
-            
-    except Exception as e:
-        print(f"Critical error during scraping: {e}")
-        os.makedirs(TMP_DIR, exist_ok=True)
-        driver.save_screenshot(os.path.join(TMP_DIR, "error_screenshot.png"))
-    finally:
-        driver.quit()
-            
-    return results
+        if should_retry and attempt < max_retries:
+            wait_sec = 5 * attempt
+            print(f"[INFO] Retrying in {wait_sec}s...")
+            time.sleep(wait_sec)
+
+    return []
 
 def send_email(results, config):
     """Compose and send the email with formatted results."""
